@@ -86,20 +86,13 @@ def validate_and_load_image(
         )
 
     if width > max_dim or height > max_dim:
-        if auto_resize:
-            scale_factor = max_dim / max(width, height)
-            new_width = max(min_dim, int(round(width * scale_factor)))
-            new_height = max(min_dim, int(round(height * scale_factor)))
-            image = image.resize(
-                (new_width, new_height),
-                resample=Image.Resampling.LANCZOS,
-            )
-        else:
-            raise ValueError(
-                f"Image is too large for reliable CPU super-resolution ({width} x {height} px). "
-                f"Please upload an image up to {max_dim} x {max_dim} px so the 4x output "
-                "does not exhaust memory or stall CPU inference."
-            )
+        scale_factor = max_dim / max(width, height)
+        new_width = max(min_dim, int(round(width * scale_factor)))
+        new_height = max(min_dim, int(round(height * scale_factor)))
+        image = image.resize(
+            (new_width, new_height),
+            resample=Image.Resampling.LANCZOS,
+        )
 
     if image.mode in ("P", "PA", "LA"):
         image = image.convert("RGBA")
