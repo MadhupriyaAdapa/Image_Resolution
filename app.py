@@ -2,7 +2,7 @@
 
 A sleek, full-width Streamlit web application with top navigation
 (Home, AI Enhance, Features, Technology, About) and a royal-blue glassmorphic
-interface powered by Real-ESRGAN x4plus + GFPGAN v1.4 + YuNet.
+interface powered by Real-ESRGAN General x4v3 + GFPGAN v1.4 + YuNet.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ from models import (
     download_model_weights,
     get_aux_path,
     has_sufficient_ram_for_gfpgan_cache,
+    is_low_memory_host,
     is_model_downloaded,
     load_gfpgan_session,
     load_superres_model,
@@ -43,6 +44,9 @@ SAMPLE_DIR = Path(__file__).resolve().parent / "sample_images"
 MODEL_KEY = "realesrgan_gfpgan_x4"
 MODEL_DISPLAY_SHORT = "Real-ESRGAN + GFPGAN"
 NAV_PAGES = ["Home", "AI Enhance", "Features", "Technology", "About"]
+CLOUD_MAX_INPUT_DIM = 512
+CLOUD_TILE_SIZE = 192
+LOCAL_TILE_SIZE = 256
 
 
 # ---------------------------------------------------------------------------
@@ -603,7 +607,7 @@ def inject_custom_css(active_page: str) -> None:
 
 @st.cache_resource(show_spinner=False)
 def get_cached_esrgan_session():
-    """Cache Real-ESRGAN x4plus ONNX session across runs for instant reuse."""
+    """Cache Real-ESRGAN General x4v3 ONNX session across runs for instant reuse."""
     return load_superres_model(MODEL_KEY)
 
 
@@ -814,7 +818,7 @@ def render_about_page() -> None:
             <div class="glass-card">
                 <div class="card-title">⚙️ How It Works</div>
                 <p class="card-desc">
-                    Images are processed through tiled Real-ESRGAN x4plus neural networks
+                    Images are processed through tiled Real-ESRGAN General x4v3 neural networks
                     for clean, artifact-free upscaling. When portraits are detected, GFPGAN v1.4
                     refines eyes, eyebrows, lips, and skin texture for natural HD results.
                 </p>
@@ -822,8 +826,8 @@ def render_about_page() -> None:
             <div class="glass-card">
                 <div class="card-title">🧠 Studio-Grade AI Pipeline</div>
                 <p class="card-desc">
-                    Uses the single best two-stage model: Real-ESRGAN x4plus for crisp 4×
-                    restoration combined with GFPGAN v1.4 and YuNet for natural HD faces.
+                    Uses a fast two-stage pipeline: compact Real-ESRGAN General x4v3 for
+                    sharp 4× upscaling combined with GFPGAN v1.4 and YuNet for natural HD faces.
                 </p>
             </div>
             <div class="glass-card">
@@ -901,13 +905,15 @@ def render_enhance_page() -> None:
                     source_name = None
 
             if source_bytes is not None and source_name is not None:
+                low_mem = is_low_memory_host()
+                active_max_dim = CLOUD_MAX_INPUT_DIM if low_mem else MAX_INPUT_DIMENSION
                 try:
                     original_image = validate_and_load_image(
                         source_bytes,
                         source_name,
                         max_file_size_bytes=MAX_FILE_SIZE_MB * 1024 * 1024,
                         min_dim=MIN_INPUT_DIMENSION,
-                        max_dim=MAX_INPUT_DIMENSION,
+                        max_dim=active_max_dim,
                         auto_resize=True,
                     )
                     orig_stats = get_image_stats(original_image)
@@ -1008,21 +1014,40 @@ def render_enhance_page() -> None:
             # Run enhancement when triggered
             if enhance_clicked and original_image is not None and orig_stats is not None:
                 if ensure_model_ready(MODEL_KEY):
-                    inf_progress = st.progress(0.0, text="Preparing Real-ESRGAN x4plus...")
+                    low_mem = is_low_memory_host()
+                    active_tile_size = CLOUD_TILE_SIZE if low_mem else LOCAL_TILE_SIZE
+                    inf_progress = st.progress(0.0, text="Preparing Real-ESRGAN...")
                     try:
                         with st.spinner(f"Enhancing image (4×) with {MODEL_DISPLAY_SHORT}..."):
                             def _on_infer_progress(fraction: float, message: str) -> None:
                                 scaled_f = fraction * 0.72 if fraction <= 1.0 else fraction
                                 inf_progress.progress(min(scaled_f, 1.0), text=message)
 
-                            esrgan_session = get_cached_esrgan_session()
-                            enhanced_image, sr_seconds = enhance_image(
-                                original_image,
-                                esrgan_session,
-                                scale=model_config.scale,
-                                backend="onnx",
-                                progress_callback=_on_infer_progress,
-                            )
+                            if low_mem:
+                                # Strict sequential mode keeps peak RAM well below 1 GB on Cloud
+                                esrgan_session = load_superres_model(MODEL_KEY)
+                                try:
+                                    enhanced_image, sr_seconds = enhance_image(
+                                        original_image,
+                                        esrgan_session,
+                                        scale=model_config.scale,
+                                        backend="onnx",
+                                        progress_callback=_on_infer_progress,
+                                        tile_size=active_tile_size,
+                                    )
+                                finally:
+                                    del esrgan_session
+                                    gc.collect()
+                            else:
+                                esrgan_session = get_cached_esrgan_session()
+                                enhanced_image, sr_seconds = enhance_image(
+                                    original_image,
+                                    esrgan_session,
+                                    scale=model_config.scale,
+                                    backend="onnx",
+                                    progress_callback=_on_infer_progress,
+                                    tile_size=active_tile_size,
+                                )
 
                             t_gfp = time.perf_counter()
 
@@ -1051,6 +1076,8 @@ def render_enhance_page() -> None:
 
                             total_seconds = sr_seconds + gfp_seconds
                             png_bytes = image_to_png_bytes(enhanced_image)
+                            if low_mem:
+                                gc.collect()
 
                         inf_progress.empty()
 

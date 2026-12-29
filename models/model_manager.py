@@ -12,6 +12,7 @@ Supports three lightweight, CPU-only deep-learning backends:
 from __future__ import annotations
 
 import ctypes
+import os
 import sys
 import time
 from dataclasses import dataclass
@@ -25,7 +26,7 @@ import requests
 WEIGHTS_DIR = Path(__file__).resolve().parent / "weights"
 DOWNLOAD_CHUNK_SIZE = 1024 * 512  # 512 KB for faster streaming downloads
 DOWNLOAD_TIMEOUT_SECONDS = 300
-MIN_MB_TO_CACHE_GFPGAN = 2800  # Keep GFPGAN cached when >= 2.8 GB RAM available
+LOW_RAM_THRESHOLD_MB = 3000  # Hosts below ~3 GB available/limit use safe low-RAM mode
 
 
 @dataclass(frozen=True)
@@ -78,34 +79,57 @@ AUX_MODELS: dict[str, AuxModelConfig] = {
 }
 
 
-# Verified official repositories (two-stage Ultra HD pipeline only)
+# Verified official repositories (fast, cloud-safe two-stage Ultra HD pipeline)
 MODEL_REGISTRY: dict[str, ModelConfig] = {
     "realesrgan_gfpgan_x4": ModelConfig(
         key="realesrgan_gfpgan_x4",
-        display_name="Real-ESRGAN x4plus + GFPGAN v1.4 — Ultra HD (Best)",
+        display_name="Real-ESRGAN v3 + GFPGAN v1.4 — Ultra HD (Fast)",
         backend="onnx_gfpgan",
         opencv_algo="",
         category="4x SR + HD Face Restoration",
         scale=4,
-        filename="real_esrgan_x4.onnx",
-        url="https://huggingface.co/SceneWorks/real-esrgan-onnx/resolve/main/real_esrgan_x4.onnx",
-        approx_size_label="388.7 MB total",
-        min_valid_bytes=40_000_000,
-        speed_label="Optimized CPU",
+        filename="realesr-general-x4v3.onnx",
+        url="https://huggingface.co/CoderViking/realesr-general-x4v3-onnx/resolve/main/realesr-general-x4v3.onnx",
+        approx_size_label="4.6 MB (+ GFPGAN for faces)",
+        min_valid_bytes=3_000_000,
+        speed_label="Fast on CPU",
         quality_label="Ultra HD (Sharp Faces & Details)",
         paper_ref="Wang et al., CVPR/ICCVW 2021",
         description=(
-            "Two-stage studio-grade pipeline: Real-ESRGAN x4plus sharpens the entire "
-            "image by 4x (hair, clothing, hands, background), then GFPGAN v1.4 with "
-            "YuNet 5-point alignment restores photorealistic eyes, eyebrows, lips, "
-            "and skin detail on every detected face."
+            "Fast two-stage studio pipeline: compact Real-ESRGAN General x4v3 "
+            "(4.6 MB) sharpens the entire image by 4x (~20x faster than RRDBNet "
+            "and safe for ~1 GB cloud RAM), then GFPGAN v1.4 with YuNet 5-point "
+            "alignment restores crisp, photorealistic detail on detected faces."
         ),
     ),
 }
 
 
-def has_sufficient_ram_for_gfpgan_cache() -> bool:
-    """Return True if available RAM is comfortably large to keep GFPGAN cached."""
+def is_low_memory_host() -> bool:
+    """Detect constrained cloud containers (e.g., Streamlit Cloud ~1 GB RAM).
+
+    Checks Streamlit Cloud markers and Linux cgroup memory limits first because
+    ``/proc/meminfo`` reports the underlying host machine's RAM inside Docker.
+    """
+    if os.environ.get("STREAMLIT_SHARING_MODE") or Path("/mount/src").is_dir():
+        return True
+
+    # Linux cgroup v2 and v1 memory limits
+    for cg_path in (
+        Path("/sys/fs/cgroup/memory.max"),
+        Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+    ):
+        try:
+            if cg_path.is_file():
+                raw = cg_path.read_text(encoding="utf-8").strip()
+                if raw.isdigit():
+                    limit_mb = int(raw) / (1024 * 1024)
+                    if 0 < limit_mb < LOW_RAM_THRESHOLD_MB:
+                        return True
+        except Exception:
+            pass
+
+    # Available physical RAM fallback
     try:
         if sys.platform == "win32":
             class _MEMORYSTATUSEX(ctypes.Structure):
@@ -124,15 +148,20 @@ def has_sufficient_ram_for_gfpgan_cache() -> bool:
             stat = _MEMORYSTATUSEX()
             stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
-                return (stat.ullAvailPhys / (1024 * 1024)) >= MIN_MB_TO_CACHE_GFPGAN
+                return (stat.ullAvailPhys / (1024 * 1024)) < LOW_RAM_THRESHOLD_MB
         elif Path("/proc/meminfo").is_file():
             for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
                 if line.startswith("MemAvailable:"):
                     avail_kb = int(line.split()[1])
-                    return (avail_kb / 1024) >= MIN_MB_TO_CACHE_GFPGAN
+                    return (avail_kb / 1024) < LOW_RAM_THRESHOLD_MB
     except Exception:
         pass
-    return False
+    return True
+
+
+def has_sufficient_ram_for_gfpgan_cache() -> bool:
+    """Return True if available RAM is comfortably large to keep GFPGAN cached."""
+    return not is_low_memory_host()
 
 
 def _stream_download(
@@ -293,18 +322,27 @@ def download_model_weights(
 
 
 def _create_onnx_session(model_path: Path, label: str) -> ort.InferenceSession:
-    """Create a fast CPU-only ONNX Runtime inference session.
+    """Create a CPU-only ONNX Runtime session tuned to the host's RAM.
 
-    Benchmarked with CPU memory arena + memory pattern enabled and
-    ``ORT_ENABLE_ALL`` graph optimizations (~2× faster inference per tile vs.
-    disabling the arena and pattern cache).
+    - Constrained cloud containers (e.g., Streamlit Cloud ~1 GB): disables the
+      CPU memory arena and pattern cache, limits threads, and uses
+      ``ORT_ENABLE_EXTENDED`` so peak memory stays well below the OOM limit.
+    - Local PCs with plenty of RAM: enables the arena, pattern cache, and
+      ``ORT_ENABLE_ALL`` for ~2× faster inference.
     """
+    low_mem = is_low_memory_host()
     try:
         sess_opts = ort.SessionOptions()
-        sess_opts.enable_cpu_mem_arena = True
-        sess_opts.enable_mem_pattern = True
         sess_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-        sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        if low_mem:
+            sess_opts.enable_cpu_mem_arena = False
+            sess_opts.enable_mem_pattern = False
+            sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_EXTENDED
+            sess_opts.intra_op_num_threads = 2
+        else:
+            sess_opts.enable_cpu_mem_arena = True
+            sess_opts.enable_mem_pattern = True
+            sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         return ort.InferenceSession(
             str(model_path),
             sess_options=sess_opts,

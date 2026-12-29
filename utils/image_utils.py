@@ -185,6 +185,8 @@ def enhance_image(
     scale: int = 4,
     backend: str = "opencv_dnn",
     progress_callback: Optional[Callable[[float, str], None]] = None,
+    tile_size: int = DEFAULT_ONNX_TILE_SIZE,
+    tile_pad: int = DEFAULT_ONNX_TILE_PAD,
 ) -> Tuple[Image.Image, float]:
     """Run genuine deep-learning 4x super-resolution on a Pillow Image.
 
@@ -211,6 +213,8 @@ def enhance_image(
             rgb_np,
             model,
             scale=scale,
+            tile_size=tile_size,
+            tile_pad=tile_pad,
             progress_callback=progress_callback,
         )
     else:

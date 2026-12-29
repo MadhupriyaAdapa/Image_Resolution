@@ -134,6 +134,7 @@ def restore_faces_gfpgan(
         rgb_np = np.array(pil_image.convert("RGB"))
 
     img_bgr = cv2.cvtColor(rgb_np, cv2.COLOR_RGB2BGR)
+    del rgb_np
     h, w = img_bgr.shape[:2]
 
     if progress_callback:
