@@ -2,10 +2,7 @@
 
 A sleek, full-width Streamlit web application with top navigation
 (Home, AI Enhance, Features, Technology, About) and a royal-blue glassmorphic
-interface powered by:
-- Real-ESRGAN x4plus + GFPGAN v1.4 + YuNet (two-stage SR + HD face restoration)
-- Real-ESRGAN ONNX models (blind real-world SR)
-- OpenCV DNN SuperRes CNN baselines (LapSRN, EDSR, ESPCN, FSRCNN)
+interface powered by Real-ESRGAN x4plus + GFPGAN v1.4 + YuNet.
 """
 
 from __future__ import annotations
@@ -23,6 +20,7 @@ from models import (
     MODEL_REGISTRY,
     download_model_weights,
     get_aux_path,
+    has_sufficient_ram_for_gfpgan_cache,
     is_model_downloaded,
     load_gfpgan_session,
     load_superres_model,
@@ -42,18 +40,9 @@ from utils import (
 )
 
 SAMPLE_DIR = Path(__file__).resolve().parent / "sample_images"
-DEFAULT_MODEL_KEY = "realesrgan_gfpgan_x4"
+MODEL_KEY = "realesrgan_gfpgan_x4"
+MODEL_DISPLAY_SHORT = "Real-ESRGAN + GFPGAN"
 NAV_PAGES = ["Home", "AI Enhance", "Features", "Technology", "About"]
-
-SHORT_MODEL_NAMES: dict[str, str] = {
-    "realesrgan_gfpgan_x4": "Real-ESRGAN + GFPGAN",
-    "realesrgan_x4plus": "Real-ESRGAN x4plus",
-    "realesr_general_x4v3": "Real-ESRGAN v3",
-    "lapsrn_x4": "LapSRN (4×)",
-    "edsr_x4": "EDSR (4×)",
-    "espcn_x4": "ESPCN (4×)",
-    "fsrcnn_x4": "FSRCNN (4×)",
-}
 
 
 # ---------------------------------------------------------------------------
@@ -613,9 +602,15 @@ def inject_custom_css(active_page: str) -> None:
 
 
 @st.cache_resource(show_spinner=False)
-def get_cached_opencv_model(model_key: str):
-    """Cache lightweight OpenCV DNN models (tiny RAM footprint)."""
-    return load_superres_model(model_key)
+def get_cached_esrgan_session():
+    """Cache Real-ESRGAN x4plus ONNX session across runs for instant reuse."""
+    return load_superres_model(MODEL_KEY)
+
+
+@st.cache_resource(show_spinner=False)
+def get_cached_gfpgan_session():
+    """Cache GFPGAN v1.4 ONNX session when the host has plenty of free RAM."""
+    return load_gfpgan_session()
 
 
 def get_available_sample_images() -> list[Path]:
@@ -825,18 +820,17 @@ def render_about_page() -> None:
                 </p>
             </div>
             <div class="glass-card">
-                <div class="card-title">🖼️ Multiple Model Choices</div>
+                <div class="card-title">🧠 Studio-Grade AI Pipeline</div>
                 <p class="card-desc">
-                    Choose Ultra HD portrait restoration, general Real-ESRGAN x4plus,
-                    lightweight Real-ESRGAN v3, or classic CNN baselines (LapSRN, EDSR,
-                    ESPCN, FSRCNN) directly inside the AI Enhance studio.
+                    Uses the single best two-stage model: Real-ESRGAN x4plus for crisp 4×
+                    restoration combined with GFPGAN v1.4 and YuNet for natural HD faces.
                 </p>
             </div>
             <div class="glass-card">
-                <div class="card-title">🔒 Safe &amp; Smooth Processing</div>
+                <div class="card-title">⚡ Fast &amp; Smooth Processing</div>
                 <p class="card-desc">
-                    Automatic smart sizing and tiled inference keep memory usage steady so
-                    you can upload photos of any resolution smoothly and download lossless PNG outputs.
+                    Session caching, optimized ONNX memory arena, tight face ROI blending,
+                    and seamless tiled inference deliver crisp results quickly and reliably.
                 </p>
             </div>
         </div>
@@ -846,15 +840,13 @@ def render_about_page() -> None:
 
 
 def render_enhance_page() -> None:
-    """Render the two-column AI Enhancement Studio matching the reference UI."""
-    # Ensure model selection & options persist cleanly across page switches
-    if "selected_model_key" not in st.session_state:
-        st.session_state["selected_model_key"] = DEFAULT_MODEL_KEY
+    """Render the two-column AI Enhancement Studio (Ultra HD model only)."""
     if "face_strength" not in st.session_state:
         st.session_state["face_strength"] = 0.90
     if "show_bicubic" not in st.session_state:
         st.session_state["show_bicubic"] = False
 
+    model_config = MODEL_REGISTRY[MODEL_KEY]
     left_col, right_col = st.columns([1.0, 1.18], gap="large", vertical_alignment="top")
 
     # Variables populated inside left_col and displayed in right_col
@@ -867,9 +859,6 @@ def render_enhance_page() -> None:
     expected_h = 0
     run_key = ""
     enhance_clicked = False
-
-    model_keys = list(MODEL_REGISTRY.keys())
-    current_model_idx = model_keys.index(st.session_state["selected_model_key"])
 
     # ---------------- LEFT CARD: AI Enhancement Studio ----------------
     with left_col:
@@ -941,29 +930,6 @@ def render_enhance_page() -> None:
                     unsafe_allow_html=True,
                 )
 
-            # Model selector & compact options (no left sidebar!)
-            selected_model_key = st.selectbox(
-                "Model",
-                options=model_keys,
-                index=current_model_idx,
-                format_func=lambda key: MODEL_REGISTRY[key].display_name,
-                key="model_selector_widget",
-            )
-            st.session_state["selected_model_key"] = selected_model_key
-            model_config = MODEL_REGISTRY[selected_model_key]
-
-            face_strength = float(st.session_state["face_strength"])
-            if model_config.backend == "onnx_gfpgan":
-                face_strength = st.slider(
-                    "Face Restoration Strength",
-                    min_value=0.50,
-                    max_value=1.00,
-                    value=face_strength,
-                    step=0.05,
-                    key="face_strength_widget",
-                )
-                st.session_state["face_strength"] = face_strength
-
             enhance_clicked = st.button(
                 "🚀 Enhance Image",
                 key="enhance_btn",
@@ -972,6 +938,16 @@ def render_enhance_page() -> None:
             )
 
             with st.expander("More options"):
+                face_strength = st.slider(
+                    "Face Restoration Strength",
+                    min_value=0.50,
+                    max_value=1.00,
+                    value=float(st.session_state["face_strength"]),
+                    step=0.05,
+                    key="face_strength_widget",
+                )
+                st.session_state["face_strength"] = face_strength
+
                 show_bicubic = st.checkbox(
                     "Show bicubic comparison",
                     value=bool(st.session_state["show_bicubic"]),
@@ -993,18 +969,12 @@ def render_enhance_page() -> None:
                     )
                     st.session_state["selected_sample"] = chosen
 
-    # Prepare run key & manage memory for current image/model combo
-    model_config = MODEL_REGISTRY[st.session_state["selected_model_key"]]
+    # Prepare run key & manage memory for current image
     if original_image is not None and orig_stats is not None and source_bytes is not None:
         expected_w = orig_stats["width"] * model_config.scale
         expected_h = orig_stats["height"] * model_config.scale
         image_hash = hashlib.sha256(source_bytes).hexdigest()[:16]
-        strength_tag = (
-            f":{st.session_state['face_strength']:.2f}"
-            if model_config.backend == "onnx_gfpgan"
-            else ""
-        )
-        run_key = f"{image_hash}:{model_config.key}{strength_tag}"
+        run_key = f"{image_hash}:{MODEL_KEY}:{st.session_state['face_strength']:.2f}"
 
         prev_stored = st.session_state.get("last_result")
         if prev_stored is not None and prev_stored.get("run_key") != run_key:
@@ -1037,51 +1007,38 @@ def render_enhance_page() -> None:
 
             # Run enhancement when triggered
             if enhance_clicked and original_image is not None and orig_stats is not None:
-                if ensure_model_ready(model_config.key):
-                    inf_progress = None
+                if ensure_model_ready(MODEL_KEY):
+                    inf_progress = st.progress(0.0, text="Preparing Real-ESRGAN x4plus...")
                     try:
-                        is_onnx = model_config.backend in ("onnx", "onnx_gfpgan")
-                        if is_onnx:
-                            inf_progress = st.progress(0.0, text=f"Loading {model_config.filename}...")
-
-                        with st.spinner(f"Enhancing image (4×) with {SHORT_MODEL_NAMES.get(model_config.key, model_config.display_name)}..."):
+                        with st.spinner(f"Enhancing image (4×) with {MODEL_DISPLAY_SHORT}..."):
                             def _on_infer_progress(fraction: float, message: str) -> None:
-                                if inf_progress is not None:
-                                    scaled_f = (
-                                        fraction * 0.72
-                                        if model_config.backend == "onnx_gfpgan" and fraction <= 1.0
-                                        else fraction
-                                    )
-                                    inf_progress.progress(min(scaled_f, 1.0), text=message)
+                                scaled_f = fraction * 0.72 if fraction <= 1.0 else fraction
+                                inf_progress.progress(min(scaled_f, 1.0), text=message)
 
-                            loaded_model = (
-                                load_superres_model(model_config.key)
-                                if is_onnx
-                                else get_cached_opencv_model(model_config.key)
+                            esrgan_session = get_cached_esrgan_session()
+                            enhanced_image, sr_seconds = enhance_image(
+                                original_image,
+                                esrgan_session,
+                                scale=model_config.scale,
+                                backend="onnx",
+                                progress_callback=_on_infer_progress,
                             )
-                            sr_backend = "onnx" if is_onnx else "opencv_dnn"
-                            try:
-                                enhanced_image, sr_seconds = enhance_image(
-                                    original_image,
-                                    loaded_model,
-                                    scale=model_config.scale,
-                                    backend=sr_backend,
-                                    progress_callback=_on_infer_progress if inf_progress is not None else None,
+
+                            t_gfp = time.perf_counter()
+
+                            def _on_face_progress(fraction: float, message: str) -> None:
+                                inf_progress.progress(min(fraction, 1.0), text=message)
+
+                            if has_sufficient_ram_for_gfpgan_cache():
+                                enhanced_image, faces_restored = restore_faces_gfpgan(
+                                    enhanced_image,
+                                    get_aux_path("yunet"),
+                                    gfpgan_session=get_cached_gfpgan_session(),
+                                    gfpgan_loader=None,
+                                    strength=float(st.session_state["face_strength"]),
+                                    progress_callback=_on_face_progress,
                                 )
-                            finally:
-                                if is_onnx:
-                                    del loaded_model
-                                    gc.collect()
-
-                            faces_restored = 0
-                            gfp_seconds = 0.0
-                            if model_config.backend == "onnx_gfpgan":
-                                t_gfp = time.perf_counter()
-
-                                def _on_face_progress(fraction: float, message: str) -> None:
-                                    if inf_progress is not None:
-                                        inf_progress.progress(min(fraction, 1.0), text=message)
-
+                            else:
                                 enhanced_image, faces_restored = restore_faces_gfpgan(
                                     enhanced_image,
                                     get_aux_path("yunet"),
@@ -1090,29 +1047,19 @@ def render_enhance_page() -> None:
                                     strength=float(st.session_state["face_strength"]),
                                     progress_callback=_on_face_progress,
                                 )
-                                gfp_seconds = time.perf_counter() - t_gfp
+                            gfp_seconds = time.perf_counter() - t_gfp
 
                             total_seconds = sr_seconds + gfp_seconds
-                            bicubic_baseline = bicubic_upscale(original_image, scale=model_config.scale)
-                            baseline_sharpness = measure_sharpness(bicubic_baseline)
-                            del bicubic_baseline
-                            enhanced_sharpness = measure_sharpness(enhanced_image)
                             png_bytes = image_to_png_bytes(enhanced_image)
-                            gc.collect()
 
-                        if inf_progress is not None:
-                            inf_progress.empty()
+                        inf_progress.empty()
 
                         st.session_state["last_result"] = {
                             "run_key": run_key,
                             "source_name": source_name,
-                            "model_name": model_config.display_name,
-                            "model_key": model_config.key,
                             "enhanced_image": enhanced_image,
                             "orig_stats": orig_stats,
                             "enh_stats": get_image_stats(enhanced_image),
-                            "baseline_sharpness": baseline_sharpness,
-                            "enhanced_sharpness": enhanced_sharpness,
                             "faces_restored": faces_restored,
                             "input_size_str": input_size_str,
                             "output_png_bytes": png_bytes,
@@ -1120,8 +1067,7 @@ def render_enhance_page() -> None:
                         }
                         st.rerun()
                     except Exception as exc:
-                        if inf_progress is not None:
-                            inf_progress.empty()
+                        inf_progress.empty()
                         st.error(f"Enhancement failed: {exc}")
 
             # Side-by-side white-framed image boxes
@@ -1188,7 +1134,6 @@ def render_enhance_page() -> None:
                 )
 
             # Bottom 3 glass mini stat cards
-            short_name = SHORT_MODEL_NAMES.get(model_config.key, model_config.display_name)
             if has_current_result and stored is not None:
                 enh_stats = stored["enh_stats"]
                 scale_val = f"4× ({enh_stats['width']}×{enh_stats['height']})"
@@ -1206,7 +1151,7 @@ def render_enhance_page() -> None:
                         <span class="mini-stat-icon">🧠</span>
                         <div>
                             <div class="mini-stat-label">Model</div>
-                            <div class="mini-stat-value">{html.escape(short_name)}</div>
+                            <div class="mini-stat-value">{MODEL_DISPLAY_SHORT}</div>
                         </div>
                     </div>
                     <div class="mini-stat-card">
@@ -1228,7 +1173,7 @@ def render_enhance_page() -> None:
                 unsafe_allow_html=True,
             )
 
-            # Optional Bicubic baseline comparison
+            # Optional Bicubic baseline comparison (computed only when requested)
             if (
                 has_current_result
                 and stored is not None
@@ -1237,17 +1182,19 @@ def render_enhance_page() -> None:
             ):
                 with st.expander("Bicubic Baseline Comparison", expanded=True):
                     bicubic_img = bicubic_upscale(original_image, scale=model_config.scale)
+                    base_sharp = measure_sharpness(bicubic_img)
+                    enh_sharp = measure_sharpness(stored["enhanced_image"])
                     bc1, bc2 = st.columns(2, gap="small")
                     with bc1:
                         st.image(
                             bicubic_img,
-                            caption=f"Bicubic · Sharpness {stored['baseline_sharpness']:.1f}",
+                            caption=f"Bicubic · Sharpness {base_sharp:.1f}",
                             width="stretch",
                         )
                     with bc2:
                         st.image(
                             stored["enhanced_image"],
-                            caption=f"Enhanced · Sharpness {stored['enhanced_sharpness']:.1f}",
+                            caption=f"Enhanced · Sharpness {enh_sharp:.1f}",
                             width="stretch",
                         )
 

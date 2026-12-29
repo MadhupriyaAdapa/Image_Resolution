@@ -158,7 +158,12 @@ def restore_faces_gfpgan(
         output_name = active_session.get_outputs()[0].name
         base_mask = _build_feathered_face_mask(512) * float(np.clip(strength, 0.0, 1.0))
 
-        canvas_bgr = img_bgr.astype(np.float32)
+        # Blend directly into a uint8 canvas using tight per-face ROI boxes
+        # (avoids allocating a huge float32 copy of the entire 4x output image).
+        canvas_bgr = img_bgr.copy()
+        face_corners = np.array(
+            [[0, 0], [512, 0], [512, 512], [0, 512]], dtype=np.float32
+        )
         total_faces = len(detections)
 
         for i, (src_pts, _score) in enumerate(detections):
@@ -176,6 +181,16 @@ def restore_faces_gfpgan(
                 continue
 
             inv_m = cv2.invertAffineTransform(affine_m)
+            # Compute tight ROI in the 4x output image so warp + blend stay tiny & fast
+            mapped = cv2.transform(face_corners[None, ...], inv_m)[0]
+            x0 = max(0, int(np.floor(mapped[:, 0].min())) - 2)
+            y0 = max(0, int(np.floor(mapped[:, 1].min())) - 2)
+            x1 = min(w, int(np.ceil(mapped[:, 0].max())) + 2)
+            y1 = min(h, int(np.ceil(mapped[:, 1].max())) + 2)
+            roi_w, roi_h = x1 - x0, y1 - y0
+            if roi_w <= 0 or roi_h <= 0:
+                continue
+
             # BORDER_REPLICATE avoids mirrored upside-down eye artifacts near top edge
             aligned_bgr = cv2.warpAffine(
                 img_bgr,
@@ -193,31 +208,37 @@ def restore_faces_gfpgan(
             )
             restored_bgr = cv2.cvtColor(restored_rgb, cv2.COLOR_RGB2BGR)
 
+            inv_roi = inv_m.copy()
+            inv_roi[0, 2] -= x0
+            inv_roi[1, 2] -= y0
+
             warped_face = cv2.warpAffine(
                 restored_bgr,
-                inv_m,
-                (w, h),
-                flags=cv2.INTER_CUBIC,
+                inv_roi,
+                (roi_w, roi_h),
+                flags=cv2.INTER_LINEAR,
                 borderMode=cv2.BORDER_CONSTANT,
             )
             warped_mask = cv2.warpAffine(
                 base_mask,
-                inv_m,
-                (w, h),
+                inv_roi,
+                (roi_w, roi_h),
                 flags=cv2.INTER_LINEAR,
                 borderMode=cv2.BORDER_CONSTANT,
             )
             warped_mask = np.clip(warped_mask, 0.0, 1.0)[..., None]
 
-            canvas_bgr = warped_face.astype(np.float32) * warped_mask + canvas_bgr * (
+            roi = canvas_bgr[y0:y1, x0:x1].astype(np.float32)
+            blended = warped_face.astype(np.float32) * warped_mask + roi * (
                 1.0 - warped_mask
             )
+            canvas_bgr[y0:y1, x0:x1] = np.clip(blended, 0, 255).astype(np.uint8)
     finally:
         if owns_session:
             del active_session
             gc.collect()
 
-    out_rgb = cv2.cvtColor(np.clip(canvas_bgr, 0, 255).astype(np.uint8), cv2.COLOR_BGR2RGB)
+    out_rgb = cv2.cvtColor(canvas_bgr, cv2.COLOR_BGR2RGB)
 
     if original_mode == "RGBA" and alpha_channel is not None:
         result_pil = Image.fromarray(np.dstack([out_rgb, alpha_channel]), mode="RGBA")
